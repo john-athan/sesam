@@ -42,20 +42,14 @@ enum Shell {
             throw VaultError("\(path) is not installed.")
         }
 
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: path)
-        task.arguments = args
-
         let outPipe = Pipe(), errPipe = Pipe(), inPipe = Pipe()
-        task.standardOutput = outPipe
-        task.standardError = errPipe
-        task.standardInput = inPipe
+        let pid = try spawn(path, args, stdin: inPipe, stdout: outPipe, stderr: errPipe)
 
-        // A CLI that finds no terminal behaves differently from one that does,
-        // and both `op` and keepassxc-cli decide that by looking at the
-        // environment as well. Keep the user's environment (op needs its
-        // session variables and the desktop app socket) and add nothing.
-        try task.run()
+        // The child holds its own copies now. Closing the parent's copy of the
+        // child's ends is what lets the reads below see end of file.
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+        try? inPipe.fileHandleForReading.close()
 
         if let stdin {
             // `write(_:)` raises an Objective-C exception on a broken pipe,
@@ -70,8 +64,17 @@ enum Shell {
         // stdout, so a poll loop after it would never get its turn: a child
         // that hangs without writing would wedge this thread for good. Killing
         // the child is what makes the read return.
-        let started = Date()
-        let watchdog = DispatchWorkItem { if task.isRunning { task.terminate() } }
+        //
+        // A pid is only ours until it is reaped; after that the kernel may hand
+        // it to somebody else. So the watchdog and the reaper share a lock, and
+        // the reaper waits for the exit without reaping (`WNOWAIT`) outside it,
+        // so a child that closed its pipes and then hung cannot hold the lock.
+        let lock = NSLock()
+        var reaped = false, killed = false
+        let watchdog = DispatchWorkItem {
+            lock.lock(); defer { lock.unlock() }
+            if !reaped { killed = true; kill(pid, SIGTERM) }
+        }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout,
                                                       execute: watchdog)
 
@@ -85,22 +88,87 @@ enum Shell {
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
         errDone.wait()
 
-        task.waitUntilExit()
-        // A child killed by a signal before the deadline crashed; one killed at
-        // or after it was killed here. The distinction only changes the message,
-        // but the wrong message sends somebody looking in the wrong place.
-        let timedOut = task.terminationReason == .uncaughtSignal
-                    && Date().timeIntervalSince(started) >= timeout
+        var info = siginfo_t()
+        while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) == -1 && errno == EINTR {}
+        var status: Int32 = 0
+        lock.lock()
+        while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+        reaped = true
+        let timedOut = killed
+        lock.unlock()
         watchdog.cancel()
+
         if timedOut {
             throw VaultError("\(URL(fileURLWithPath: path).lastPathComponent) "
                              + "did not answer in \(Int(timeout))s.")
         }
 
-        return Result(status: task.terminationStatus, out: outData,
+        // The wait status, unpacked by hand: Swift does not import the
+        // WIFEXITED family of macros. A child ended by a signal reports the
+        // signal number, the same as `Process.terminationStatus` did.
+        let signal = status & 0x7f
+        let code = signal == 0 ? (status >> 8) & 0xff : signal
+        return Result(status: code, out: outData,
                       err: String(decoding: errData, as: UTF8.self)
                             .trimmingCharacters(in: .whitespacesAndNewlines))
     }
+
+    /// Start `path` as its own responsible process.
+    ///
+    /// **Why not `Process`.** macOS decides whether a process may read another
+    /// app's data (its group container) by asking about the *responsible*
+    /// process, which for a child is normally the app that started it. `op`
+    /// finds the 1Password desktop app by reading a settings file in
+    /// 1Password's group container. Started by Sesam, that read is judged as
+    /// Sesam's and refused with "operation not permitted", and `op` concludes
+    /// the desktop app is not there: "No accounts configured for use with
+    /// 1Password CLI". From a terminal the terminal is responsible and has the
+    /// permission, which is why `sesam index` worked and the menu bar app did
+    /// not. Disclaiming makes `op` responsible for itself, and `op` is signed
+    /// by the same team as the container it reads.
+    ///
+    /// `responsibility_spawnattrs_setdisclaim` is how terminals and launchers
+    /// do this. It is not in a public header, so it is looked up at run time;
+    /// without it the spawn still happens, the old way.
+    ///
+    /// `POSIX_SPAWN_CLOEXEC_DEFAULT` keeps every descriptor Sesam has open out
+    /// of the child except the three pipes, the same promise `Process` made.
+    private static func spawn(_ path: String, _ args: [String],
+                              stdin: Pipe, stdout: Pipe, stderr: Pipe) throws -> pid_t {
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+        _ = disclaim?(&attr, 1)
+
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_adddup2(&actions, stdin.fileHandleForReading.fileDescriptor, 0)
+        posix_spawn_file_actions_adddup2(&actions, stdout.fileHandleForWriting.fileDescriptor, 1)
+        posix_spawn_file_actions_adddup2(&actions, stderr.fileHandleForWriting.fileDescriptor, 2)
+
+        // The user's environment, unchanged: op needs its session variables.
+        let argv: [UnsafeMutablePointer<CChar>?] = ([path] + args).map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, path, &actions, &attr, argv, environ)
+        guard rc == 0 else {
+            throw VaultError("\(URL(fileURLWithPath: path).lastPathComponent) "
+                             + "could not be started: \(String(cString: strerror(rc))).")
+        }
+        return pid
+    }
+
+    private typealias Disclaim = @convention(c) (UnsafeMutablePointer<posix_spawnattr_t?>, Int32) -> Int32
+
+    private static let disclaim: Disclaim? = {
+        // RTLD_DEFAULT, which Swift does not import.
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2),
+                                 "responsibility_spawnattrs_setdisclaim") else { return nil }
+        return unsafeBitCast(symbol, to: Disclaim.self)
+    }()
 
     /// The first of `candidates` that exists and can be run, or nil. Used to
     /// find `op` and `keepassxc-cli` without asking the user where they are:
