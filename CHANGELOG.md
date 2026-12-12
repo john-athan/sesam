@@ -6,6 +6,8 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-12
+
 ### Fixed
 - 1Password works from the menu bar app again: `op` now runs as its own process for macOS, so it may read the 1Password app's data and no longer reports "No accounts configured"
 
